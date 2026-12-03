@@ -1,4 +1,6 @@
+import json
 import re
+import urllib.request
 import pandas as pd
 import streamlit as st
 
@@ -205,7 +207,7 @@ st.markdown(
         word-break: keep-all;
     }
 
-    /* 썸네일 16:9 비율 고정 (썸네일이 존재할 때만 렌더링) */
+    /* 썸네일 16:9 비율 고정 */
     div[data-testid="stImage"] img {
         width: 100% !important;
         aspect-ratio: 16 / 9;
@@ -219,6 +221,7 @@ st.markdown(
         display: flex !important;
         justify-content: flex-end !important;
         margin-top: 0.45rem;
+        margin-bottom: 0.35rem;
     }
     div[data-testid="stLinkButton"] a {
         width: auto !important;
@@ -229,6 +232,28 @@ st.markdown(
         border-radius: 10px;
         min-height: 2.35rem;
         white-space: nowrap;
+    }
+
+    /* 길드원 메모 영역 스타일 */
+    .memo-item {
+        background-color: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 0.55rem 0.75rem;
+        margin-bottom: 0.45rem;
+        font-size: 0.88rem;
+        line-height: 1.45;
+        color: #1e293b;
+        word-break: keep-all;
+    }
+    .memo-meta {
+        font-size: 0.76rem;
+        color: #64748b;
+        margin-bottom: 0.2rem;
+    }
+    .memo-nick {
+        font-weight: 800;
+        color: #0f172a;
     }
 
     /* 퀵 키워드 / 검색 / 초기화 버튼 스타일 */
@@ -272,6 +297,7 @@ st.markdown(
 
 SHEET_URL = "https://docs.google.com/spreadsheets/d/145aySTpsARc4M__VD0ve9FaO0h-EK3nE27aWF-uI4Ww/edit?gid=0#gid=0"
 QUICK_KEYWORDS = ["오렌", "중재", "혼돈", "전방", "후방", "카산", "드라쿠스"]
+MEMO_WEBAPP_URL = st.secrets.get("MEMO_WEBAPP_URL", "").strip()
 
 
 def to_csv_url(sheet_url: str) -> str:
@@ -352,7 +378,106 @@ def load_sheet_data(url: str) -> pd.DataFrame:
     return pd.read_csv(to_csv_url(url))
 
 
+@st.cache_data(ttl=5)
+def load_memos_from_webapp(webapp_url: str) -> list[dict]:
+    if not webapp_url:
+        return []
+    try:
+        req = urllib.request.Request(webapp_url, method="GET")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok"):
+                return data.get("memos", [])
+    except Exception:
+        pass
+    return []
+
+
+def post_memo_to_webapp(webapp_url: str, video_id: str, nickname: str, comment: str) -> bool:
+    if not webapp_url:
+        return False
+    try:
+        payload = json.dumps(
+            {
+                "video_id": video_id,
+                "nickname": nickname,
+                "comment": comment,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            webapp_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            return bool(res.get("ok"))
+    except Exception:
+        return False
+
+
+def render_memo_box(video_key: str, widget_idx: int, all_memos: list[dict]) -> None:
+    item_memos = [
+        m for m in all_memos if str(m.get("video_id", "")).strip() == str(video_key).strip()
+    ]
+    count = len(item_memos)
+
+    with st.expander(f"💬 길드원 메모 ({count})", expanded=False):
+        if count == 0:
+            st.caption("아직 등록된 메모가 없습니다. 첫 공략 팁을 남겨보세요!")
+        else:
+            for m in item_memos:
+                nick = str(m.get("nickname", "")).strip() or "길드원"
+                text = str(m.get("comment", "")).strip()
+                created = str(m.get("created_at", "")).strip()
+                st.markdown(
+                    f'<div class="memo-item">'
+                    f'<div class="memo-meta"><span class="memo-nick">{nick}</span> · {created}</div>'
+                    f'<div>{text}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+
+        if not MEMO_WEBAPP_URL:
+            st.caption("※ Streamlit Secrets에 MEMO_WEBAPP_URL을 등록하면 메모 작성이 활성화됩니다.")
+            return
+
+        with st.form(key=f"memo_form_{video_key}_{widget_idx}", clear_on_submit=True):
+            c1, c2 = st.columns([1.2, 2.8])
+            with c1:
+                nick_input = st.text_input(
+                    "닉네임",
+                    placeholder="닉네임",
+                    label_visibility="collapsed",
+                )
+            with c2:
+                comment_input = st.text_input(
+                    "메모 내용",
+                    placeholder="공략 팁 · 스펙 메모 남기기",
+                    label_visibility="collapsed",
+                )
+            submitted = st.form_submit_button("메모 등록", use_container_width=True)
+
+            if submitted:
+                if not comment_input.strip():
+                    st.warning("메모 내용을 입력해 주세요.")
+                else:
+                    ok = post_memo_to_webapp(
+                        MEMO_WEBAPP_URL,
+                        str(video_key).strip(),
+                        nick_input.strip() or "길드원",
+                        comment_input.strip(),
+                    )
+                    if ok:
+                        load_memos_from_webapp.clear()
+                        st.rerun()
+                    else:
+                        st.error("메모 저장에 실패했습니다. 웹 앱 배포 권한을 확인해 주세요.")
+
+
 df = load_sheet_data(SHEET_URL)
+all_memos = load_memos_from_webapp(MEMO_WEBAPP_URL)
 
 for col in ["공략제목", "썸네일링크", "드라이브영상링크", "구분"]:
     if col not in df.columns:
@@ -502,12 +627,13 @@ if len(filtered) == 0:
     st.info("선택한 조건에 맞는 공략이 없습니다. 검색어, 구분 탭 또는 기간을 바꿔보세요.")
 else:
     current_date_section = None
-    for _, row in filtered.iterrows():
+    for row_idx, (_, row) in enumerate(filtered.iterrows()):
         title = str(row["공략제목"]).strip()
         cat = str(row["구분"]).strip()
         date_label = str(row["_date_label"]).strip()
         video_url = str(row["드라이브영상링크"]).strip()
         thumb_url = get_thumbnail_url(str(row["썸네일링크"]))
+        video_key = extract_drive_id(video_url) or title
 
         if date_label != current_date_section:
             current_date_section = date_label
@@ -537,3 +663,4 @@ else:
                 st.image(thumb_url, use_container_width=True)
 
             st.link_button("▶ VIDEO", video_url, type="primary")
+            render_memo_box(video_key, row_idx, all_memos)
